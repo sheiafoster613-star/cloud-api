@@ -23,28 +23,40 @@ cloudinary.config({
   api_key: process.env.CLOUDINARY_API_KEY,
   api_secret: process.env.CLOUDINARY_API_SECRET,
 });
-console.log('Cloudinary configuration check:', {
+
+console.log('Cloudinary configuration:', {
   cloud_name_exists: !!process.env.CLOUDINARY_CLOUD_NAME,
   api_key_exists: !!process.env.CLOUDINARY_API_KEY,
   api_secret_exists: !!process.env.CLOUDINARY_API_SECRET,
 });
+
 // Upload image to Cloudinary
 async function uploadImage(imageSource) {
+  if (!imageSource || typeof imageSource !== 'string') {
+    throw new Error('A valid image source is required.');
+  }
+
+  // Allow existing image URLs without uploading them again
+  if (imageSource.startsWith('https://res.cloudinary.com/')) {
+    return imageSource;
+  }
+
   try {
     const result = await cloudinary.uploader.upload(imageSource, {
       folder: 'threadsync/products',
       resource_type: 'image',
     });
 
-    return result.secure_url;
-  } catch (err) {
-    console.warn('Cloudinary upload failed:', err.message);
-
-    if (imageSource && imageSource.startsWith('http')) {
-      return imageSource;
+    if (!result.secure_url) {
+      throw new Error('Cloudinary did not return an image URL.');
     }
 
-    throw err;
+    console.log('Image uploaded successfully:', result.public_id);
+
+    return result.secure_url;
+  } catch (err) {
+    console.error('Cloudinary upload failed:', err.message);
+    throw new Error('Image upload failed: ' + err.message);
   }
 }
 
@@ -69,6 +81,7 @@ app.get('/api/products', async (req, res) => {
 
     res.json(result.rows);
   } catch (err) {
+    console.error('GET PRODUCTS ERROR:', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -82,6 +95,7 @@ app.get('/api/categories', async (req, res) => {
 
     res.json(result.rows);
   } catch (err) {
+    console.error('GET CATEGORIES ERROR:', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -90,15 +104,17 @@ app.get('/api/categories', async (req, res) => {
 app.post('/api/products', async (req, res) => {
   const { name, category_id, price, description, imageSource } = req.body;
 
-  if (!name || price === undefined) {
+  if (!name || price === undefined || price === null) {
     return res.status(400).json({
       error: 'name and price are required',
     });
   }
 
-  const client = await pool.connect();
+  let client;
 
   try {
+    client = await pool.connect();
+
     await client.query('BEGIN');
 
     let image_url =
@@ -113,7 +129,13 @@ app.post('/api/products', async (req, res) => {
        (name, category_id, price, description, image_url)
        VALUES ($1, $2, $3, $4, $5)
        RETURNING id`,
-      [name, category_id || null, price, description || null, image_url]
+      [
+        name,
+        category_id || null,
+        price,
+        description || null,
+        image_url,
+      ]
     );
 
     await client.query(
@@ -123,16 +145,29 @@ app.post('/api/products', async (req, res) => {
 
     await client.query('COMMIT');
 
-    res.json({
+    console.log('Product created successfully:', name);
+
+    res.status(201).json({
       success: true,
       id: productRes.rows[0].id,
       image_url,
     });
   } catch (err) {
-    await client.query('ROLLBACK');
-    res.status(500).json({ error: err.message });
+    if (client) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+
+    console.error('CREATE PRODUCT ERROR:', err);
+
+    res.status(500).json({
+      error: err.message,
+      detail: err.detail || null,
+      code: err.code || null,
+    });
   } finally {
-    client.release();
+    if (client) {
+      client.release();
+    }
   }
 });
 
@@ -167,6 +202,7 @@ app.put('/api/products/:id', async (req, res) => {
 
     res.json({ success: true });
   } catch (err) {
+    console.error('UPDATE PRODUCT ERROR:', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -175,10 +211,15 @@ app.put('/api/products/:id', async (req, res) => {
 app.post('/api/upload-image', async (req, res) => {
   try {
     const { imageSource } = req.body;
+
     const url = await uploadImage(imageSource);
 
-    res.json({ success: true, url });
+    res.json({
+      success: true,
+      url,
+    });
   } catch (err) {
+    console.error('UPLOAD IMAGE ERROR:', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -186,9 +227,12 @@ app.post('/api/upload-image', async (req, res) => {
 // POST online checkout
 app.post('/api/store-checkout', async (req, res) => {
   const { cart, totalAmount } = req.body;
-  const client = await pool.connect();
+
+  let client;
 
   try {
+    client = await pool.connect();
+
     await client.query('BEGIN');
 
     const orderRes = await client.query(
@@ -211,21 +255,31 @@ app.post('/api/store-checkout', async (req, res) => {
     }
 
     await client.query('COMMIT');
+
     res.json({ success: true });
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (client) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+
+    console.error('STORE CHECKOUT ERROR:', err);
     res.status(500).json({ error: err.message });
   } finally {
-    client.release();
+    if (client) {
+      client.release();
+    }
   }
 });
 
 // POST sync sales from local POS to cloud
 app.post('/api/sync-sales', async (req, res) => {
   const { local_order_id, total_amount, items } = req.body;
-  const client = await pool.connect();
+
+  let client;
 
   try {
+    client = await pool.connect();
+
     await client.query('BEGIN');
 
     const orderRes = await client.query(
@@ -238,7 +292,10 @@ app.post('/api/sync-sales', async (req, res) => {
 
     if (orderRes.rowCount === 0) {
       await client.query('COMMIT');
-      return res.json({ success: true, message: 'Already synced' });
+      return res.json({
+        success: true,
+        message: 'Already synced',
+      });
     }
 
     const orderId = orderRes.rows[0].id;
@@ -258,12 +315,19 @@ app.post('/api/sync-sales', async (req, res) => {
     }
 
     await client.query('COMMIT');
+
     res.json({ success: true });
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (client) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+
+    console.error('SYNC SALES ERROR:', err);
     res.status(500).json({ error: err.message });
   } finally {
-    client.release();
+    if (client) {
+      client.release();
+    }
   }
 });
 
@@ -281,6 +345,7 @@ app.get('/api/sync-inventory', async (req, res) => {
 
     res.json(result.rows);
   } catch (err) {
+    console.error('SYNC INVENTORY ERROR:', err);
     res.status(500).json({ error: err.message });
   }
 });
