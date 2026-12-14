@@ -23,7 +23,11 @@ cloudinary.config({
   api_key: process.env.CLOUDINARY_API_KEY,
   api_secret: process.env.CLOUDINARY_API_SECRET,
 });
-
+console.log('Cloudinary configuration check:', {
+  cloud_name_exists: !!process.env.CLOUDINARY_CLOUD_NAME,
+  api_key_exists: !!process.env.CLOUDINARY_API_KEY,
+  api_secret_exists: !!process.env.CLOUDINARY_API_SECRET,
+});
 // Upload image to Cloudinary
 async function uploadImage(imageSource) {
   try {
